@@ -1,0 +1,114 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # icloudpd-x: iCloud Photos backup in a single container
+    # (WebUI, multi-account, resumable downloads, verification),
+    # packaged unmodified from the official baofeidyz/icloudpd-x
+    # Docker Hub image, version-pinned to the 0.2.1 tag for amd64
+    # and arm64 (Hub tag API, 2026-12-19: amd64 125,533,343 B,
+    # sha256:424fb9d5a936dacf09bb91f3b514a3b1c904c8daf5151aed189b46b01fabbe70;
+    # arm64 121,682,460 B,
+    # sha256:8e6ec5473b31a2e230916261ebe7f44cf53ab91819ccfede8c396033fdae0e3b),
+    # not latest. MIT licensed (see upstream-LICENSE.txt; confirmed
+    # by Worker A from the GitHub API + LICENSE text).
+    # One container, one published port: only the web UI (7788
+    # inside the container) is published, at <NAS>:19522.
+    # No external database is used: the SQLite backup index
+    # (/database/icloud_backup.db), the app config (/config) and
+    # the downloaded photos (/photos) all live in the volumes
+    # below. No fixed default login: the first visit to the WebUI
+    # asks you to set an administrator password.
+    image: baofeidyz/icloudpd-x:0.2.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      # PUID/PGID 1000:1000 matches the non-root user below. The
+      # upstream entrypoint (entrypoint.sh) rebuilds the runtime
+      # user icloudx with these ids and drops privileges with gosu
+      # when started as root; when started directly as uid 1000 it
+      # skips the privilege drop and runs /run.sh as-is.
+      - PUID=1000
+      - PGID=1000
+      # TZ for log timestamps and backup scheduling.
+      - TZ=Asia/Tokyo
+      # Explicit paths (these are also the image defaults):
+      # the SQLite backup index, the photos destination and the
+      # config directory. Photos are stored per account under
+      # /photos/account-<id>/.
+      - ICLOUD_BACKUP_DB=/database/icloud_backup.db
+      - PHOTOS_DIR=/photos
+      # TAILSCALE_ENABLED=false is DELIBERATE. The image ships an
+      # optional built-in Tailscale daemon, but it needs root to
+      # start tailscaled (and NET_ADMIN / /dev/net/tun for kernel
+      # tun mode), which this non-root package cannot provide.
+      # With TAILSCALE_ENABLED=false the entrypoint skips the
+      # daemon entirely and the service starts normally; remote
+      # access is then the admin's own VPN or reverse proxy, not
+      # this package. TAILSCALE_AUTH_KEY is deliberately unset:
+      # a literal auth key must never be baked into the package.
+      # ICLOUDPD_MASTER_KEY is deliberately unset: without it the
+      # app auto-generates /config/master.key (mode 0600) once and
+      # encrypts stored Apple ID passwords with AES-256-GCM.
+    # The TOS app data folder holds everything that must persist:
+    # the app config (/config, incl. master.key and the Tailscale
+    # state dir when enabled), the SQLite backup index
+    # (/database/icloud_backup.db) and the downloaded photos
+    # (/photos). /photos grows with the iCloud library, so make
+    # sure the volume has room before the first full backup.
+    # Deleting the app data folder deletes the whole photo backup;
+    # back it up before upgrading.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/database:/database
+      - /Volume1/DockerAppData/__APP_ID__/photos:/photos
+    # Web UI only (7788 inside the container) at
+    # http://<NAS>:19522/. This is the only published port. The
+    # connection is plain HTTP, so use port 19522 on a trusted LAN
+    # only. There is no preset password: the first visit asks you
+    # to set an administrator password. Apple ID sign-in happens
+    # afterwards on the "iCloud auth" page in the WebUI.
+    ports:
+      - "19522:7788"
+    # user: "1000:1000" is DELIBERATE (V1 remediation). The image
+    # ships no USER directive (upstream Dockerfile, final stage
+    # defaults to root), so the explicit numeric user makes
+    # non-root execution certain. The upstream entrypoint handles
+    # a non-root start: the root-only branches (user rebuild,
+    # tailscaled start, sudoers grant) are skipped, prepare_dirs
+    # only fixes mount-point ownership when it mismatches (errors
+    # swallowed), and /run.sh runs the Alembic migration and the
+    # backend directly as uid 1000. All writes go to the volumes
+    # above, so uid 1000 is expected to work; actual non-root
+    # startup is still TO BE CONFIRMED by the live boot check.
+    # The app needs no root-only operation: port 7788 is
+    # unprivileged. No privileged mode, host networking or device
+    # access is needed. This non-root user is disclosed in the
+    # .lang in all 26 languages and in the submission Remarks.
+    # No secrets are set here on purpose: the master key is
+    # auto-generated into /config on first start.
+    user: "1000:1000"
+    # Healthcheck: the image ships its own HEALTHCHECK
+    # (Dockerfile): curl -fsS http://127.0.0.1:7788/health/live.
+    # The same probe is repeated here so the TOS installer sees
+    # an explicit healthcheck key. /health/live answers 200 only
+    # when the backend is up; Tailscale login state does not
+    # affect health (upstream entrypoint comment).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7788/health/live || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Graceful stop: the upstream compose example sets a 60s stop
+    # grace period so the backend (tini + uvicorn) can finish a
+    # running download cleanly on SIGTERM.
+    stop_grace_period: 60s
+    # NO custom command or entrypoint override (deliberate). The
+    # stock entrypoint (tini + entrypoint.sh) runs the Alembic
+    # migration via /run.sh and then the backend unchanged.
+
+x-app-meta:
+  web:
+    port: 19522
+    protocol: http
